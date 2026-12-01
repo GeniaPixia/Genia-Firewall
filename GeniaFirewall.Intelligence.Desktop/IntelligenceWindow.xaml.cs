@@ -29,7 +29,14 @@ public partial class IntelligenceWindow : Window
             CloseButton.Content = "Close";
             FilterLabel.Text = "Show";
             SearchLabel.Text = "Search";
-            SearchTextBox.ToolTip = "Find by process name, PID, path or endpoint";
+            SearchTextBox.ToolTip = "Name, PID, path, endpoint. pid:123 — exact PID.";
+            ConnectionsTab.Header = "Connections";
+            ProcessesTab.Header = "By process";
+            ProcessDetailsButton.Content = "Process connections";
+            ProcessExplanation.Text = "Counts of rows in the current filter, not traffic volumes. Select a process for details.";
+            var processHeaders = new[] { "Process", "PID", "Rows", "External TCP*", "Loopback", "LAN TCP", "LISTEN", "UDP", "Unknown", "Paired rows", "Possible peers*" };
+            for (var i = 0; i < processHeaders.Length; i++)
+                ProcessesGrid.Columns[i].Header = processHeaders[i];
             var labels = new[] { "All connections", "External TCP", "Loopback", "LAN (TCP)", "TCP listeners", "UDP sockets", "Unknown" };
             for (var i = 0; i < labels.Length; i++)
                 if (ScopeFilterComboBox.Items[i] is ComboBoxItem item)
@@ -97,9 +104,12 @@ public partial class IntelligenceWindow : Window
             .Where(row => NetworkInsightFiltering.Matches(
                 row, filter, SearchTextBox.Text,
                 _peerPairs.TryGetValue(row, out var peer) ? peer.ProcessName : null))
-            .Select(row => new InsightRow(row, _ru,
-                _peerPairs.TryGetValue(row, out var peer) ? peer : null)).ToArray();
-        ObservationsGrid.ItemsSource = filtered;
+            .ToArray();
+        ObservationsGrid.ItemsSource = filtered.Select(row => new InsightRow(row, _ru,
+            _peerPairs.TryGetValue(row, out var peer) ? peer : null)).ToArray();
+        var overview = ProcessInsightOverview.Build(filtered, _peerPairs);
+        ProcessesGrid.ItemsSource = overview;
+        ProcessDetailsButton.IsEnabled = ProcessesGrid.SelectedItem is ProcessInsightSummary;
 
         var source = _lastSnapshot.Connections;
         var external = source.Count(row => row.Scope == ObservationScope.ExternalCandidate);
@@ -112,12 +122,27 @@ public partial class IntelligenceWindow : Window
         var summary = _ru
             ? $"Показано {filtered.Length} из {source.Count} · внешний TCP*: {external} · Loopback: {loopback} · LAN TCP: {lan} · слушающие: {listeners} · UDP: {udp} · пар localhost*: {candidatePairs} · снимок {timestamp}"
             : $"Showing {filtered.Length} of {source.Count} · external TCP*: {external} · loopback: {loopback} · LAN TCP: {lan} · listeners: {listeners} · UDP: {udp} · local pairs*: {candidatePairs} · snapshot {timestamp}";
+        summary += _ru ? $" · процессов в фильтре: {overview.Count}" : $" · processes in filter: {overview.Count}";
         if (!_lastSnapshot.Complete)
             summary += (_ru ? " · неполный снимок: " : " · partial snapshot: ") +
                 string.Join("; ", _lastSnapshot.Issues);
         if (_lastSnapshot.Truncated)
             summary += _ru ? " · ограничено 2000 строками" : " · limited to 2000 rows";
         ResultText.Text = summary;
+    }
+
+    private void ProcessSelection_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (ProcessDetailsButton is not null)
+            ProcessDetailsButton.IsEnabled = ProcessesGrid?.SelectedItem is ProcessInsightSummary;
+    }
+
+    private void ProcessDetails_Click(object sender, RoutedEventArgs e)
+    {
+        if (ProcessesGrid.SelectedItem is not ProcessInsightSummary selected) return;
+        // Exact PID match, retaining the current scope selector. Never query the OS here.
+        SearchTextBox.Text = "pid:" + selected.Pid.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        ViewTabs.SelectedItem = ConnectionsTab;
     }
 
     private void Close_Click(object sender, RoutedEventArgs e) => Close();

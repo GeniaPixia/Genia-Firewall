@@ -135,3 +135,40 @@ if (!NetworkInsightFiltering.Matches(chrome, InsightViewFilter.Loopback, "sing-b
     throw new InvalidOperationException("LOOPBACK_CORRELATION_FAIL: peer name filter");
 
 Console.WriteLine("GENIAFIREWALL_LOOPBACK_CORRELATION_TESTS=PASS");
+
+
+// Process overview is derived only from the already-filtered snapshot.
+// Same names with distinct PIDs must remain distinct.
+var anotherChrome = chrome with { Pid = 1101, LocalEndpoint = "127.0.0.1:40124" };
+var chromeExternal = chrome with { LocalEndpoint = "192.168.1.11:4444",
+    RemoteEndpoint = "8.8.8.8:443", Scope = ObservationScope.ExternalCandidate };
+var unknownRow = chrome with { LocalEndpoint = "127.0.0.1:3333",
+    RemoteEndpoint = "192.0.2.1:80", Scope = ObservationScope.Unknown };
+var overviewRows = new[] { chrome, proxy, listener, udpSocket, anotherChrome,
+    chromeExternal, unknownRow, synthetic[4] };
+var overviewPeers = LoopbackPeerCorrelation.FindPeers(overviewRows);
+var overview = ProcessInsightOverview.Build(overviewRows, overviewPeers);
+var browserOverview = overview.Single(row => row.Pid == chrome.Pid);
+if (overview.Count != 5 || overview.Sum(row => row.Total) != overviewRows.Length ||
+    browserOverview.Total != 3 || browserOverview.ExternalTcp != 1 ||
+    browserOverview.Loopback != 1 || browserOverview.Unknown != 1 ||
+    browserOverview.PairedRows != 1 || !browserOverview.PeerNames.Contains("sing-box.exe") ||
+    overview.Single(row => row.Pid == proxy.Pid).Listeners != 1 ||
+    overview.Single(row => row.Pid == udpSocket.Pid).UdpSockets != 1 ||
+    overview.Single(row => row.Pid == synthetic[4].Pid).LanTcp != 1)
+    throw new InvalidOperationException("PROCESS_OVERVIEW_FAIL: identity/scope totals");
+if (overview.Any(row => row.Total != row.ExternalTcp + row.Loopback + row.LanTcp +
+        row.Listeners + row.UdpSockets + row.Unknown))
+    throw new InvalidOperationException("PROCESS_OVERVIEW_FAIL: count conservation");
+var filteredOverview = ProcessInsightOverview.Build([chrome], overviewPeers);
+if (filteredOverview.Count != 1 || filteredOverview[0].PairedRows != 1 ||
+    filteredOverview[0].Total != 1 ||
+    ProcessInsightOverview.Build([], overviewPeers).Count != 0)
+    throw new InvalidOperationException("PROCESS_OVERVIEW_FAIL: filtered or empty snapshot");
+if (!NetworkInsightFiltering.Matches(chrome, InsightViewFilter.All, "pid:101") ||
+    NetworkInsightFiltering.Matches(anotherChrome, InsightViewFilter.All, "pid:101") ||
+    NetworkInsightFiltering.Matches(chrome, InsightViewFilter.UdpSockets, "pid:101") ||
+    NetworkInsightFiltering.Matches(chrome, InsightViewFilter.All, "pid:abc") ||
+    NetworkInsightFiltering.Matches(chrome, InsightViewFilter.All, "pid:"))
+    throw new InvalidOperationException("PROCESS_OVERVIEW_FAIL: exact PID details");
+Console.WriteLine("GENIAFIREWALL_PROCESS_OVERVIEW_TESTS=PASS");

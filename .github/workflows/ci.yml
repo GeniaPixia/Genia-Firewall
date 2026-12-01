@@ -56,8 +56,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $out = 'publish/intelligence-qa'
-          $archive = 'publish/GeniaFirewall-Intelligence-0.8.0-READONLY-TEST-win-x64.zip'
-          $sha = 'publish/GeniaFirewall-Intelligence-0.8.0-READONLY-TEST-SHA256.txt'
+          $archive = 'publish/GeniaFirewall-Intelligence-0.8.0-Preview2-READONLY-TEST-win-x64.zip'
+          $sha = 'publish/GeniaFirewall-Intelligence-0.8.0-Preview2-READONLY-TEST-SHA256.txt'
           dotnet publish GeniaFirewall.Intelligence.Smoke/GeniaFirewall.Intelligence.Smoke.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:PublishTrimmed=false -p:DebugType=None -p:DebugSymbols=false --output $out
           if ($LASTEXITCODE -ne 0) { throw 'Read-only test GUI publish failed' }
           $items = @(Get-ChildItem -LiteralPath $out -File -Force)
@@ -72,9 +72,9 @@ jobs:
       - name: Upload standalone Windows read-only test
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: GeniaFirewall-Intelligence-0.8.0-READONLY-TEST-win-x64
+          name: GeniaFirewall-Intelligence-0.8.0-Preview2-READONLY-TEST-win-x64
           path: |
-            publish/GeniaFirewall-Intelligence-0.8.0-READONLY-TEST-win-x64.zip
-            publish/GeniaFirewall-Intelligence-0.8.0-READONLY-TEST-SHA256.txt
+            publish/GeniaFirewall-Intelligence-0.8.0-Preview2-READONLY-TEST-win-x64.zip
+            publish/GeniaFirewall-Intelligence-0.8.0-Preview2-READONLY-TEST-SHA256.txt
           if-no-files-found: error
           retention-days: 14

@@ -31,6 +31,10 @@ public static class NetworkInsightFiltering
         if (!matchesScope) return false;
         if (string.IsNullOrWhiteSpace(query)) return true;
         var v = query.Trim();
+        if (v.StartsWith("pid:", StringComparison.OrdinalIgnoreCase))
+            return int.TryParse(v.AsSpan(4), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out var exactPid)
+                && exactPid > 0 && row.Pid == exactPid;
         return row.Pid.ToString().Contains(v, StringComparison.OrdinalIgnoreCase)
             || row.ProcessName.Contains(v, StringComparison.OrdinalIgnoreCase)
             || row.ExecutablePath.Contains(v, StringComparison.OrdinalIgnoreCase)

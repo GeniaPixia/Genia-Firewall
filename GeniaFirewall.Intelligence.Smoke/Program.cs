@@ -19,7 +19,7 @@ internal static class Program
             "ru", StringComparison.OrdinalIgnoreCase);
         var window = new IntelligenceWindow(ru)
         {
-            Title = "GeniaFirewall Intelligence 0.8.0 — READ-ONLY TEST"
+            Title = "GeniaFirewall Intelligence 0.8.0 Preview 2 — READ-ONLY TEST"
         };
         app.Run(window);
     }
