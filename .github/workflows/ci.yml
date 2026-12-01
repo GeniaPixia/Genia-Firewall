@@ -51,6 +51,12 @@ jobs:
           pwsh -NoProfile -File $script -SnapshotOnly
           if ($LASTEXITCODE -ne 0) { throw 'Native WFP live export failed' }
 
+      - name: Acceptance harness self-test (no firewall writes)
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File ./tools/Test-GeniaFirewall-Acceptance.ps1 -SelfTest
+          if ($LASTEXITCODE -ne 0) { throw 'Acceptance self-test failed' }
+
       - name: Publish and verify single-EXE portable package
         shell: cmd
         run: publish-portable.cmd
