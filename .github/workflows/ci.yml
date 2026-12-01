@@ -57,6 +57,14 @@ jobs:
           pwsh -NoProfile -File ./tools/Test-GeniaFirewall-Acceptance.ps1 -SelfTest
           if ($LASTEXITCODE -ne 0) { throw 'Acceptance self-test failed' }
 
+      - name: Autostart task definition regression and isolated scheduler round trip
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File ./tools/Test-AutostartTaskDefinition.ps1 -SelfTest
+          if ($LASTEXITCODE -ne 0) { throw 'Autostart task definition self-test failed' }
+          pwsh -NoProfile -File ./tools/Test-AutostartTaskDefinition.ps1 -SchedulerRoundTrip
+          if ($LASTEXITCODE -ne 0) { throw 'Autostart scheduler round trip failed' }
+
       - name: Publish and verify single-EXE portable package
         shell: cmd
         run: publish-portable.cmd
