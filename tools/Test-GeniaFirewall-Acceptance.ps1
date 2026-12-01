@@ -236,7 +236,12 @@ function Test-Status($s,[string]$Version) {
     $required = @('Running','WfpEngineOpen','DynamicSession','ProviderRegistered',
         'SubLayerRegistered','WfpBackendActive','ProtectionEnabled',
         'RuntimeFilterCleanupVerified','FilterWeightPlanValid')
-    foreach ($key in $required) { if ($s[$key] -ne $true) { return $false } }
+    foreach ($key in $required) {
+        if (-not $s.Contains($key) -or $s[$key] -isnot [bool] -or -not $s[$key]) { return $false }
+    }
+    foreach ($key in @('ProtocolVersion','ProductVersion','ServiceName','PolicyMode','ActiveFilterCount','ResidualRuntimeFilterCount')) {
+        if (-not $s.Contains($key) -or $null -eq $s[$key]) { return $false }
+    }
     return ($s.ProtocolVersion -eq '13' -and $s.ProductVersion -eq $Version -and
         $s.ServiceName -eq 'GeniaFirewallService' -and
         [int]$s.PolicyMode -eq 0 -and [int]$s.ActiveFilterCount -gt 0 -and
@@ -290,6 +295,9 @@ function Invoke-AcceptanceSelfTest {
     if (-not (Test-Status $s '0.7.4.0')) { throw 'Status positive test failed' }
     $s.ProtectionEnabled=$false
     if (Test-Status $s '0.7.4.0') { throw 'Status false-positive test failed' }
+    $s.ProtectionEnabled=$true
+    $s.Remove('ResidualRuntimeFilterCount')
+    if (Test-Status $s '0.7.4.0') { throw 'Missing status field accepted' }
     Write-Host 'GENIAFIREWALL_ACCEPTANCE_SELFTEST=PASS' -ForegroundColor Green
 }
 
@@ -378,7 +386,7 @@ Check 'A09_SIGNATURES' {
     $root=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'GeniaFirewall'
     $files=@($uiPath,(Join-Path $root 'Service\GeniaFirewall.Service.exe'),
         (Join-Path $root 'Autostart\GeniaFirewall.Autostart.exe'))
-    $statuses=@(foreach($file in $files){ (Get-AuthenticodeSignature -FilePath $file -ErrorAction Stop).Status.ToString() })
+    $statuses=@(foreach($file in $files){ (Get-AuthenticodeSignature -LiteralPath $file -ErrorAction Stop).Status.ToString() })
     if (@($statuses | Where-Object { $_ -ne 'Valid' }).Count -eq 0) {
         Add-Result 'A09_SIGNATURES' 'PASS' 'Authenticode Valid для трёх файлов; издатель и упаковка требуют отдельного ревью'
     } else { Add-Result 'A09_SIGNATURES' 'HOLD' ('UI/Service/Launcher: ' + ($statuses -join '/')) }
@@ -409,11 +417,11 @@ if ($AutomaticOnly -or -not $preflightOk) {
             if ($sameUi -and $before.Wfp.OwnedCount -gt 0 -and
                 (Test-Equal $before.Wfp $during.Wfp) -and (Test-Equal $before.Wfp $after.Wfp) -and
                 (Test-Equal $before.Wfp $during.Wfp -Owned) -and (Test-Equal $before.Wfp $after.Wfp -Owned)) {
-                Add-Result 'B01_WFP_SNAPSHOTS' 'PASS' 'Три экспортированных снимка совпали (не непрерывный аудит)'
+                Add-Result 'B01_WFP_SNAPSHOTS' 'PASS' 'Три экспортированных снимка совпали (не непрерывный аудит)' 'ASSISTED'
             } else { Add-Result 'B01_WFP_SNAPSHOTS' 'HOLD' 'Изменение снимков/процесса или нет базовых Genia-фильтров; требуется разбор' }
             if ($sameUi -and (Test-MetadataEqual $before.Metadata $during.Metadata) -and
                 (Test-MetadataEqual $before.Metadata $after.Metadata)) {
-                Add-Result 'B02_WF_METADATA' 'PASS' 'ActiveStore и PersistentStore: метаданные совпали в трёх снимках'
+                Add-Result 'B02_WF_METADATA' 'PASS' 'ActiveStore и PersistentStore: метаданные совпали в трёх снимках' 'ASSISTED'
             } else { Add-Result 'B02_WF_METADATA' 'HOLD' 'Изменение метаданных или процесса; требуется разбор' }
         } catch {
             foreach($id in @('B01_WFP_SNAPSHOTS','B02_WF_METADATA')){
