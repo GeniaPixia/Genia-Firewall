@@ -40,7 +40,7 @@
                     <Image Source="Assets/geniafirewall.png" Width="22" Height="22" Stretch="Uniform" />
                     <TextBlock Text="GeniaFirewall" FontSize="14" FontWeight="SemiBold" Margin="7,0,0,0" VerticalAlignment="Center" />
                     <Border Background="#EEEAFE" CornerRadius="5" Padding="5,2" Margin="6,0,0,0">
-                        <TextBlock Text="0.7.4 RC3" Foreground="{StaticResource AccentBrush}" FontSize="9.5" FontWeight="SemiBold" />
+                        <TextBlock Text="0.7.4 RC3 Intelligence Preview2" Foreground="{StaticResource AccentBrush}" FontSize="9.5" FontWeight="SemiBold" />
                     </Border>
                 </StackPanel>
 
@@ -336,9 +336,14 @@
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="12" />
+                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <TextBlock x:Name="StatusText" Text="{DynamicResource Main.Ready}" FontSize="10" Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center" />
-                <TextBlock x:Name="SummaryText" Grid.Column="1" Text="0 приложений" FontSize="10" Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center" />
+                <Button Grid.Column="1" Height="20" Padding="8,0" FontSize="10"
+                        Content="{DynamicResource Main.Intelligence}"
+                        ToolTip="{DynamicResource Main.IntelligenceHint}" Click="IntelligenceButton_Click"/>
+                <TextBlock x:Name="SummaryText" Grid.Column="3" Text="0 приложений" FontSize="10" Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center" />
             </Grid>
         </Border>
     </Grid>

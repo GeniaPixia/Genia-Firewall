@@ -3,7 +3,7 @@ setlocal EnableExtensions
 cd /d "%~dp0"
 
 set "VERSION=0.7.4.0"
-set "LABEL=0.7.4-RC3"
+set "LABEL=0.7.4-RC3-Intelligence-Preview2"
 set "DISPLAY_VERSION=%LABEL:-= %"
 set "OUT=.\publish\GeniaFirewall-%LABEL%-win-x64"
 set "SERVICE_STAGE=.\publish\.service-%LABEL%-win-x64"
