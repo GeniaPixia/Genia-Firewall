@@ -23,6 +23,7 @@ public partial class MainWindow : Window
     private readonly WindowsFirewallBackend _windowsFirewall = new();
     private readonly WfpPlatformProbeService _wfpPlatform = new();
     private readonly GeniaFirewallServiceClient _serviceClient = new();
+    private readonly ServiceLifecycleManager _serviceLifecycle = new();
     private readonly WfpServiceBackend _wfpFirewall;
     private IFirewallBackend _firewall;
     private readonly AutostartService _autostart = new();
@@ -51,6 +52,7 @@ public partial class MainWindow : Window
     private FirewallMode _mode = FirewallMode.Normal;
     private bool _allowExit;
     private bool _trayHintShown;
+    private bool _backgroundStartupHidden;
     private bool _promptOpen;
     private bool _initializing = true;
     private bool _activityDirty;
@@ -59,13 +61,34 @@ public partial class MainWindow : Window
     private ListSortDirection _sortDirection = ListSortDirection.Ascending;
     private GridViewColumnHeader? _sortHeader;
 
+    public static readonly DependencyProperty IsBlockAllEffectiveProperty = DependencyProperty.Register(
+        nameof(IsBlockAllEffective),
+        typeof(bool),
+        typeof(MainWindow),
+        new PropertyMetadata(false));
+
     public ObservableCollection<ManagedApplication> Applications { get; } = [];
+
+    public bool IsBlockAllEffective
+    {
+        get => (bool)GetValue(IsBlockAllEffectiveProperty);
+        private set => SetValue(IsBlockAllEffectiveProperty, value);
+    }
 
     public MainWindow()
     {
         _wfpFirewall = new WfpServiceBackend(_serviceClient);
         _firewall = _windowsFirewall;
         InitializeComponent();
+        if (_startedInBackground)
+        {
+            // StartupUri calls Show() before Loaded. Keep that initial native window
+            // invisible and out of the taskbar during background initialization.
+            Opacity = 0;
+            ShowInTaskbar = false;
+            ShowActivated = false;
+        }
+
         LocalizationService.Configure(UiLanguage.Auto);
         DataContext = this;
         _diagnostics = new DiagnosticsService(_store.DataDirectory);
@@ -106,6 +129,16 @@ public partial class MainWindow : Window
 
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
+        if (_startedInBackground && !_backgroundStartupHidden)
+        {
+            // Hide before asynchronous service/WFP and application loading begins.
+            // Do not show a 'hidden to tray' hint or capture the startup window position.
+            _backgroundStartupHidden = true;
+            Hide();
+        }
+
+        string? serviceStartupNotice = null;
+        var settingsNeedSave = false;
         try
         {
             _store.ValidatePortableStorage();
@@ -116,10 +149,83 @@ public partial class MainWindow : Window
             LocalizationService.Configure(_settings.UiLanguage);
             _settings.StartWithWindows = _autostart.IsEnabled();
             if (!Enum.IsDefined(_settings.BackendMode))
+            {
                 _settings.BackendMode = FirewallBackendMode.WindowsFirewallCompatibility;
+                settingsNeedSave = true;
+            }
+
+            if (_settings.ServiceEnabled)
+            {
+                try
+                {
+                    var lifecycleStatus = await Task.Run(() =>
+                        _serviceLifecycle.EnsureInstalledAndRunning(
+                            _settings.BackendMode == FirewallBackendMode.WindowsFirewallCompatibility));
+                    await WaitForServiceIpcReadyAsync(TimeSpan.FromSeconds(8));
+                    _diagnostics.Log($"Embedded service lifecycle ready: {lifecycleStatus.Description}; binary={lifecycleStatus.BinaryPath}");
+
+                    // Compatibility mode must never coexist with a stale persisted WFP policy.
+                    if (_settings.BackendMode == FirewallBackendMode.WindowsFirewallCompatibility)
+                        ClearWfpRuntimeOrThrow("single-EXE startup in Compatibility mode");
+                }
+                catch (Exception ex)
+                {
+                    _diagnostics.LogException("Embedded service installation/startup verification", ex);
+                    try
+                    {
+                        await Task.Run(_serviceLifecycle.DeactivateAndRemove);
+                    }
+                    catch (Exception cleanupError)
+                    {
+                        _diagnostics.LogException("Service cleanup after startup verification failure", cleanupError);
+                    }
+
+                    if (_settings.BackendMode == FirewallBackendMode.GeniaFirewallWfp)
+                    {
+                        _settings.BackendMode = FirewallBackendMode.WindowsFirewallCompatibility;
+                        settingsNeedSave = true;
+                    }
+
+                    serviceStartupNotice = L(
+                        $"Служба WFP не активирована; безопасно выбран Compatibility backend. {ex.Message}",
+                        $"The WFP service was not activated; the Compatibility backend was selected safely. {ex.Message}");
+                }
+            }
+            else
+            {
+                try
+                {
+                    var disabledStatus = _serviceLifecycle.GetStatus();
+                    if (disabledStatus.Installed || disabledStatus.BinaryPresent)
+                    {
+                        await Task.Run(_serviceLifecycle.DeactivateAndRemove);
+                        _diagnostics.Log("ServiceEnabled=false enforced at startup: stale SCM registration/binary removed.");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _diagnostics.LogException("Enforce disabled service state at startup", ex);
+                    serviceStartupNotice = L(
+                        $"Служба отмечена как деактивированная, но её остатки не удалось полностью удалить: {ex.Message}",
+                        $"The service is marked disabled, but its remnants could not be removed completely: {ex.Message}");
+                }
+
+                if (_settings.BackendMode == FirewallBackendMode.GeniaFirewallWfp)
+                {
+                    _settings.BackendMode = FirewallBackendMode.WindowsFirewallCompatibility;
+                    settingsNeedSave = true;
+                    serviceStartupNotice ??= L(
+                        "Служба деактивирована в настройках; выбран Compatibility backend.",
+                        "The service is disabled in Settings; the Compatibility backend was selected.");
+                }
+            }
+
             _firewall = GetBackend(_settings.BackendMode);
             if (!Enum.IsDefined(_settings.Mode))
+            {
                 _settings.Mode = FirewallMode.Normal;
+                settingsNeedSave = true;
+            }
 
             _protectionEnabled = _settings.ProtectionEnabled;
             _mode = _settings.Mode;
@@ -248,6 +354,9 @@ public partial class MainWindow : Window
             _activityPersistTimer.Start();
             _temporaryRuleTimer.Start();
 
+            if (settingsNeedSave)
+                await SaveSettingsSilentlyAsync();
+
             RefreshLocalization();
             UpdateProtectionUi();
             RefreshList();
@@ -257,6 +366,8 @@ public partial class MainWindow : Window
             var recoveryNotice = _store.ConsumeRecoveryNotice();
             if (applicationsDatabaseUnavailable)
                 SetStatus(L("База приложений повреждена и не восстановлена. Существующие firewall-правила сохранены; см. Data\\Logs и .corrupt.", "The application database is damaged and could not be recovered. Existing firewall rules were preserved; see Data\\Logs and .corrupt."));
+            else if (!string.IsNullOrWhiteSpace(serviceStartupNotice))
+                SetStatus(serviceStartupNotice);
             else if (!string.IsNullOrWhiteSpace(recoveryNotice))
                 SetStatus(recoveryNotice);
             else if (removedMissing > 0 || sanitizedEntries > 0 || changedExecutables > 0 || resetTemporaryRules > 0)
@@ -267,10 +378,6 @@ public partial class MainWindow : Window
             if (changedExecutables > 0 && _settings.ShowTrayNotifications)
                 _trayIcon.ShowChangedApplicationsHint(changedExecutables);
 
-            if (_startedInBackground)
-            {
-                _ = Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() => HideToTray(showHint: false)));
-            }
         }
         catch (Exception ex)
         {
@@ -352,6 +459,11 @@ public partial class MainWindow : Window
 
     private void RestoreFromTray()
     {
+        // The first user-requested frame must be fully visible after hidden startup.
+        Opacity = 1;
+        ShowInTaskbar = true;
+        ShowActivated = true;
+
         if (!IsVisible)
             Show();
 
@@ -383,6 +495,15 @@ public partial class MainWindow : Window
 
     private void SettingsButton_Click(object sender, RoutedEventArgs e) => OpenSettings();
 
+    private void IntelligenceButton_Click(object sender, RoutedEventArgs e)
+    {
+        // The Intelligence collector is created only after this user interaction.
+        // No background monitoring, rules, logs or network queries are added.
+        var window = new GeniaFirewall.Intelligence.Desktop.IntelligenceWindow(
+            LocalizationService.EffectiveLanguage == UiLanguage.Russian) { Owner = this };
+        window.ShowDialog();
+    }
+
     private async void OpenSettings()
     {
         var previousBackendMode = _settings.BackendMode;
@@ -410,7 +531,10 @@ public partial class MainWindow : Window
                 removeRulesAction: DisableAndRemoveRulesAsync,
                 exportConfigurationAction: ExportConfigurationAsync,
                 importConfigurationAction: ImportConfigurationAsync,
-                diagnosticsProvider: BuildDiagnosticsText);
+                diagnosticsProvider: BuildDiagnosticsText,
+                serviceStatusProvider: _serviceLifecycle.GetStatus,
+                activateServiceAction: ActivateServiceAsync,
+                deactivateServiceAction: DeactivateServiceAsync);
 
             if (IsVisible)
                 window.Owner = this;
@@ -418,6 +542,11 @@ public partial class MainWindow : Window
             if (window.ShowDialog() != true)
                 return;
 
+            // Service buttons apply immediately while the modal dialog is open. Use the
+            // actual runtime backend as the handoff source when Save is clicked afterwards.
+            previousBackendMode = _settings.BackendMode;
+            previousSettings.BackendMode = _settings.BackendMode;
+            previousSettings.ServiceEnabled = _settings.ServiceEnabled;
             _settings = window.ResultSettings;
             _settings.RuntimeQuarantines ??= [];
             _settings.StartWithWindows = _autostart.IsEnabled();
@@ -425,6 +554,21 @@ public partial class MainWindow : Window
             _settings.Mode = _mode;
             LocalizationService.Configure(_settings.UiLanguage);
             RefreshLocalization();
+
+            if (_settings.BackendMode == FirewallBackendMode.GeniaFirewallWfp)
+            {
+                if (!_settings.ServiceEnabled)
+                    throw new InvalidOperationException(L(
+                        "Сначала активируйте системную службу GeniaFirewall.",
+                        "Activate the GeniaFirewall system service first."));
+
+                var lifecycleStatus = _serviceLifecycle.GetStatus();
+                if (!IsServiceReady(lifecycleStatus))
+                {
+                    await Task.Run(() => _serviceLifecycle.EnsureInstalledAndRunning());
+                    await WaitForServiceIpcReadyAsync(TimeSpan.FromSeconds(8));
+                }
+            }
 
             if (trustedSystemModeWasEnabled && !_settings.TrustVerifiedSystemProcesses)
             {
@@ -475,6 +619,141 @@ public partial class MainWindow : Window
             ShowError(L("Не удалось открыть или сохранить настройки.", "Failed to open or save settings."), ex);
         }
     }
+
+    private async Task<ServiceLifecycleStatus> ActivateServiceAsync()
+    {
+        try
+        {
+            var status = await Task.Run(() =>
+                _serviceLifecycle.EnsureInstalledAndRunning(
+                    _settings.BackendMode == FirewallBackendMode.WindowsFirewallCompatibility));
+            await WaitForServiceIpcReadyAsync(TimeSpan.FromSeconds(8));
+
+            // A previously persisted WFP policy must not become active merely because the
+            // service was re-enabled while Compatibility mode is selected.
+            if (_settings.BackendMode == FirewallBackendMode.WindowsFirewallCompatibility)
+            {
+                ClearWfpRuntimeOrThrow("service activation in Compatibility mode");
+                _windowsFirewall.SynchronizeState(
+                    GetPolicyApplications(FirewallBackendMode.WindowsFirewallCompatibility),
+                    _protectionEnabled,
+                    _mode);
+                _firewall = _windowsFirewall;
+            }
+
+            _settings.ServiceEnabled = true;
+            await SaveSettingsAsync();
+            _diagnostics.Log($"Embedded service activated: {status.Description}; binary={status.BinaryPath}");
+            return _serviceLifecycle.GetStatus();
+        }
+        catch
+        {
+            // Stopping the dynamic service session is the safest fallback if activation or
+            // stale-policy verification did not complete.
+            try { await Task.Run(_serviceLifecycle.DeactivateAndRemove); } catch { }
+            _settings.ServiceEnabled = false;
+            if (_settings.BackendMode == FirewallBackendMode.GeniaFirewallWfp)
+            {
+                _settings.BackendMode = FirewallBackendMode.WindowsFirewallCompatibility;
+                _firewall = _windowsFirewall;
+            }
+            await SaveSettingsSilentlyAsync();
+            throw;
+        }
+    }
+
+    private async Task<ServiceLifecycleStatus> DeactivateServiceAsync()
+    {
+        var previousBackend = _settings.BackendMode;
+        var lifecycleStatus = _serviceLifecycle.GetStatus();
+
+        // If any installation remnants exist, start the trusted embedded payload so it can
+        // atomically persist a disabled policy and prove that its WFP session is empty.
+        if (lifecycleStatus.Installed || lifecycleStatus.BinaryPresent)
+        {
+            await Task.Run(() => _serviceLifecycle.EnsureInstalledAndRunning(startWithDisabledPolicy: true));
+            await WaitForServiceIpcReadyAsync(TimeSpan.FromSeconds(8));
+            ClearWfpRuntimeOrThrow("service deactivation");
+        }
+        else
+        {
+            _diagnostics.Log("Service deactivation: SCM registration and protected binary are already absent; no dynamic service session can remain.");
+        }
+
+        try
+        {
+            _windowsFirewall.SynchronizeState(
+                GetPolicyApplications(FirewallBackendMode.WindowsFirewallCompatibility),
+                _protectionEnabled,
+                _mode);
+        }
+        catch
+        {
+            if (previousBackend == FirewallBackendMode.GeniaFirewallWfp &&
+                (lifecycleStatus.Installed || lifecycleStatus.BinaryPresent))
+            {
+                try
+                {
+                    _wfpFirewall.SynchronizeState(
+                        GetPolicyApplications(FirewallBackendMode.GeniaFirewallWfp),
+                        _protectionEnabled,
+                        _mode);
+                }
+                catch (Exception restoreError)
+                {
+                    _diagnostics.LogException("Restore WFP after service-deactivation handoff failure", restoreError);
+                }
+            }
+            throw;
+        }
+
+        _settings.BackendMode = FirewallBackendMode.WindowsFirewallCompatibility;
+        _firewall = _windowsFirewall;
+
+        try
+        {
+            var removed = await Task.Run(_serviceLifecycle.DeactivateAndRemove);
+            _settings.ServiceEnabled = false;
+            await SaveSettingsAsync();
+            _diagnostics.Log("Embedded service deactivated: WFP clear verified, Compatibility synchronized, SCM registration and protected binary removed.");
+            return removed;
+        }
+        catch
+        {
+            var current = _serviceLifecycle.GetStatus();
+            _settings.ServiceEnabled = current.Installed || current.BinaryPresent;
+            await SaveSettingsSilentlyAsync();
+            throw;
+        }
+    }
+
+    private async Task WaitForServiceIpcReadyAsync(TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        string lastDescription = "no IPC response";
+        while (DateTime.UtcNow < deadline)
+        {
+            var probe = _serviceClient.Probe(500);
+            lastDescription = probe.Description;
+            if (probe.Reachable && probe.Status is { } status &&
+                status.Running &&
+                string.Equals(status.ServiceName, GeniaFirewall.Protocol.ServiceProtocol.ServiceName, StringComparison.Ordinal) &&
+                string.Equals(status.ProtocolVersion, GeniaFirewall.Protocol.ServiceProtocol.ProtocolVersion, StringComparison.Ordinal) &&
+                string.Equals(status.ProductVersion, GeniaFirewall.Protocol.ServiceProtocol.ProductVersion, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            await Task.Delay(100);
+        }
+
+        throw new TimeoutException($"GeniaFirewall.Service IPC did not become ready: {lastDescription}");
+    }
+
+    private static bool IsServiceReady(ServiceLifecycleStatus status) =>
+        status.Installed && status.Running && status.BinaryPresent &&
+        status.PayloadVerified && status.ConfigurationValid && status.StorageProtected &&
+        status.ServiceObjectProtected;
 
     private async Task ToggleTrustedSystemModeAsync()
     {
@@ -672,6 +951,10 @@ public partial class MainWindow : Window
 
     private async Task SetAccessAsync(ManagedApplication application, FirewallAccess access, ApplicationRuleProfile ruleProfile = ApplicationRuleProfile.Default)
     {
+        var effectiveRuleProfile = ruleProfile == ApplicationRuleProfile.Default
+            ? GetCanonicalRuleProfile(access)
+            : ruleProfile;
+
         var previousAccess = application.Access;
         var previousRuleProfile = application.RuleProfile;
         var previousChanged = application.FingerprintChanged;
@@ -689,7 +972,7 @@ public partial class MainWindow : Window
 
         application.FingerprintChanged = false;
         application.Access = access;
-        application.RuleProfile = ruleProfile;
+        application.RuleProfile = effectiveRuleProfile;
         application.IsTrustedSystem = false;
         application.TrustReason = string.Empty;
         application.SuppressPromptNotifications = false;
@@ -702,9 +985,7 @@ public partial class MainWindow : Window
             await PersistAsync();
             RefreshHandledPaths();
             RefreshList();
-            SetStatus(ruleProfile == ApplicationRuleProfile.Default
-                ? $"{application.Name}: {GetAccessActionResult(access)}."
-                : $"{application.Name}: {application.RuleProfileLabel}.");
+            SetStatus($"{application.Name}: {application.RuleProfileLabel}.");
         }
         catch (Exception ex)
         {
@@ -881,7 +1162,7 @@ public partial class MainWindow : Window
         {
             var result = System.Windows.MessageBox.Show(
                 this,
-                L("Защита будет включена в режиме «Блокировать всё». Исходящие подключения будут заблокированы.\n\nПродолжить?", "Protection will be enabled in Block all mode. Outbound connections will be blocked.\n\nContinue?"),
+                L("Защита будет включена в режиме «Блокировать всё». Интернет, VPN/TUN и локальные loopback-подключения будут заблокированы.\n\nПродолжить?", "Protection will be enabled in Block all mode. Internet, VPN/TUN, and local loopback connections will be blocked.\n\nContinue?"),
                 "GeniaFirewall",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Warning);
@@ -930,7 +1211,7 @@ public partial class MainWindow : Window
         {
             var result = System.Windows.MessageBox.Show(
                 this,
-                L("Режим «Блокировать всё» создаст глобальное правило, запрещающее исходящие подключения. Интернет у программ временно перестанет работать до смены режима.\n\nВключить?", "Block all mode creates a global rule that blocks outbound connections. Applications will temporarily lose network access until the mode is changed.\n\nEnable it?"),
+                L("Режим «Блокировать всё» перекроет все правила приложений и заблокирует интернет, VPN/TUN и локальные loopback-подключения до смены режима. Сохранённые правила не будут удалены.\n\nВключить?", "Block all mode overrides every application rule and blocks internet, VPN/TUN, and local loopback connections until the mode is changed. Saved rules will not be deleted.\n\nEnable it?"),
                 "GeniaFirewall",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Warning);
@@ -1609,6 +1890,7 @@ public partial class MainWindow : Window
                 var application = FindApplication(connection.ExePath);
                 var createdApplication = application is null;
                 var previousAccess = application?.Access ?? FirewallAccess.Ask;
+                var previousRuleProfile = application?.RuleProfile ?? ApplicationRuleProfile.Ask;
                 var previousChanged = application?.FingerprintChanged ?? false;
                 var previousUntil = application?.TemporaryAllowUntilUtc;
                 var previousProcessId = application?.TemporaryAllowProcessId ?? 0;
@@ -1627,7 +1909,7 @@ public partial class MainWindow : Window
                     // The user's decision acknowledges the executable that exists right now.
                     await CaptureFingerprintBaselineAsync(application);
                     application.Access = access;
-                    application.RuleProfile = ApplicationRuleProfile.Default;
+                    application.RuleProfile = GetCanonicalRuleProfile(access);
                     application.FingerprintChanged = false;
                 }
 
@@ -1669,6 +1951,7 @@ public partial class MainWindow : Window
                     else
                     {
                         application.Access = previousAccess;
+                        application.RuleProfile = previousRuleProfile;
                         application.FingerprintChanged = previousChanged;
                         application.TemporaryAllowUntilUtc = previousUntil;
                         application.TemporaryAllowProcessId = previousProcessId;
@@ -1845,6 +2128,13 @@ public partial class MainWindow : Window
         return result.Length <= maxLength ? result : result[..maxLength];
     }
 
+    private static ApplicationRuleProfile GetCanonicalRuleProfile(FirewallAccess access) => access switch
+    {
+        FirewallAccess.Allow => ApplicationRuleProfile.EnableAll,
+        FirewallAccess.Block => ApplicationRuleProfile.DisableAll,
+        _ => ApplicationRuleProfile.Ask
+    };
+
     private ManagedApplication CreateApplication(string exePath, FirewallAccess access)
     {
         var name = Path.GetFileNameWithoutExtension(exePath);
@@ -1870,6 +2160,7 @@ public partial class MainWindow : Window
             Name = name,
             ExePath = exePath,
             Access = access,
+            RuleProfile = GetCanonicalRuleProfile(access),
             IconSource = ExecutableMetadataService.TryLoadIcon(exePath)
         };
 
@@ -1950,7 +2241,10 @@ public partial class MainWindow : Window
         var application = SelectedApplication;
         var hasSelection = application is not null;
 
-        ContextAllowItem.Visibility = hasSelection && (application!.Access != FirewallAccess.Allow || application.IsTemporaryAllow)
+        ContextAllowItem.Visibility = hasSelection &&
+            (application!.Access != FirewallAccess.Allow ||
+             application.IsTemporaryAllow ||
+             application.RuleProfile != ApplicationRuleProfile.EnableAll)
             ? Visibility.Visible
             : Visibility.Collapsed;
 
@@ -2099,7 +2393,7 @@ public partial class MainWindow : Window
         {
             await CaptureFingerprintBaselineAsync(application);
             application.Access = FirewallAccess.Allow;
-            application.RuleProfile = ApplicationRuleProfile.Default;
+            application.RuleProfile = ApplicationRuleProfile.EnableAll;
             application.FingerprintChanged = false;
             application.IsTrustedSystem = false;
             application.TrustReason = string.Empty;
@@ -2978,6 +3272,21 @@ public partial class MainWindow : Window
 
         try
         {
+            var lifecycle = _serviceLifecycle.GetStatus();
+            lines.Add(ru
+                ? $"Жизненный цикл Service: разрешена={(_settings.ServiceEnabled ? yes : no)} · установлена={(lifecycle.Installed ? yes : no)} · запущена={(lifecycle.Running ? yes : no)} · payload={(lifecycle.PayloadVerified ? "проверен" : "не проверен")} · SCM={(lifecycle.ConfigurationValid ? "проверен" : "не проверен")} · ACL файлов={(lifecycle.StorageProtected ? "защищён" : "не проверен")} · ACL службы={(lifecycle.ServiceObjectProtected ? "защищён" : "не проверен")}"
+                : $"Service lifecycle: enabled={(_settings.ServiceEnabled ? yes : no)} · installed={(lifecycle.Installed ? yes : no)} · running={(lifecycle.Running ? yes : no)} · payload={(lifecycle.PayloadVerified ? "verified" : "unverified")} · SCM={(lifecycle.ConfigurationValid ? "verified" : "unverified")} · file ACL={(lifecycle.StorageProtected ? "protected" : "unverified")} · service ACL={(lifecycle.ServiceObjectProtected ? "protected" : "unverified")}");
+            lines.Add((ru ? "Service binary: " : "Service binary: ") + lifecycle.BinaryPath);
+        }
+        catch (Exception ex)
+        {
+            lines.Add(ru
+                ? $"Жизненный цикл Service: ошибка проверки — {ex.Message}"
+                : $"Service lifecycle: probe error — {ex.Message}");
+        }
+
+        try
+        {
             var serviceProbe = _serviceClient.Probe();
             if (!serviceProbe.Reachable || serviceProbe.Status is null)
             {
@@ -3047,7 +3356,7 @@ public partial class MainWindow : Window
             ? $"Не напоминать: {Applications.Count(app => app.Access == FirewallAccess.Ask && app.SuppressPromptNotifications)} приложений"
             : $"Do not remind: {Applications.Count(app => app.Access == FirewallAccess.Ask && app.SuppressPromptNotifications)} applications");
         lines.Add(ru
-            ? $"Quick Rules: EnableAll={Applications.Count(app => app.RuleProfile == ApplicationRuleProfile.EnableAll)} · OutgoingOnly={Applications.Count(app => app.RuleProfile == ApplicationRuleProfile.OutgoingOnly)} · IncomingOnly={Applications.Count(app => app.RuleProfile == ApplicationRuleProfile.IncomingOnly)} · DisableAll={Applications.Count(app => app.RuleProfile == ApplicationRuleProfile.DisableAll)} · Ask={Applications.Count(app => app.RuleProfile == ApplicationRuleProfile.Ask)}"
+            ? $"Quick Rules: EnableAll={Applications.Count(app => app.RuleProfile == ApplicationRuleProfile.EnableAll)} · OutgoingOnly={Applications.Count(app => app.RuleProfile == ApplicationRuleProfile.OutgoingOnly)} · IncomingOnly={Applications.Count(app => app.RuleProfile == ApplicationRuleProfile.IncomingOnly)} · DisableAll={Applications.Count(app => app.RuleProfile == ApplicationRuleProfile.DisableAll)} · Ask={Applications.Count(app => app.RuleProfile == ApplicationRuleProfile.Ask)} · Default={Applications.Count(app => app.RuleProfile == ApplicationRuleProfile.Default)}"
             : $"Quick Rules: EnableAll={Applications.Count(app => app.RuleProfile == ApplicationRuleProfile.EnableAll)} · OutgoingOnly={Applications.Count(app => app.RuleProfile == ApplicationRuleProfile.OutgoingOnly)} · IncomingOnly={Applications.Count(app => app.RuleProfile == ApplicationRuleProfile.IncomingOnly)} · DisableAll={Applications.Count(app => app.RuleProfile == ApplicationRuleProfile.DisableAll)} · Ask={Applications.Count(app => app.RuleProfile == ApplicationRuleProfile.Ask)}");
         lines.Add(ru
             ? $"Язык: {_settings.UiLanguage} → {LocalizationService.EffectiveLanguage}"
@@ -3112,6 +3421,7 @@ public partial class MainWindow : Window
             ExePath = item.ExePath,
             DisplayName = item.DisplayName
         }).ToList(),
+        ServiceEnabled = _settings.ServiceEnabled,
         ConfirmBlockAll = _settings.ConfirmBlockAll,
         RemoveMissingOnStartup = _settings.RemoveMissingOnStartup,
         TrustVerifiedSystemProcesses = _settings.TrustVerifiedSystemProcesses,
@@ -3196,6 +3506,7 @@ public partial class MainWindow : Window
 
     private void UpdateProtectionUi()
     {
+        IsBlockAllEffective = _protectionEnabled && _mode == FirewallMode.BlockAll;
         ProtectionText.Text = _protectionEnabled
             ? LocalizationService.Get("Main.ProtectionOn")
             : LocalizationService.Get("Main.ProtectionOff");

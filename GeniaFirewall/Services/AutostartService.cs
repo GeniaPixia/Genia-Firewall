@@ -1,6 +1,6 @@
 using System.Diagnostics;
 using System.IO;
-using System.Security;
+using System.Xml.Linq;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
@@ -16,7 +16,7 @@ public sealed class AutostartService
     private const string LegacyRunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string LegacyValueName = "GeniaFirewall";
     private const string TaskName = "GeniaFirewall Portable Autostart";
-    private const string TaskNamespace = "http://schemas.microsoft.com/windows/2004/02/mit/task";
+    private readonly ServiceLifecycleManager _launcherLifecycle = new();
 
     public bool IsEnabled()
     {
@@ -29,14 +29,10 @@ public sealed class AutostartService
 
     public bool IsConfiguredForCurrentExecutable()
     {
-        if (!TryGetScheduledTaskInfo(out var taskInfo) || !taskInfo.Enabled)
-            return false;
-
         try
         {
-            var expected = BuildExpectedTaskAction();
-            return PathsEqual(taskInfo.Command, expected.Command) &&
-                   string.Equals(taskInfo.Arguments, expected.Arguments, StringComparison.Ordinal);
+            return _launcherLifecycle.IsVerifiedAutostartLauncherPresent() &&
+                   IsTaskDefinitionCurrent();
         }
         catch
         {
@@ -44,17 +40,40 @@ public sealed class AutostartService
         }
     }
 
+    private bool IsTaskDefinitionCurrent()
+    {
+        var expectedXml = BuildExpectedTaskXml();
+        return TryGetScheduledTaskInfo(out var taskInfo, expectedXml, strict: true) &&
+               taskInfo.Enabled && taskInfo.DefinitionMatches;
+    }
+
     public void SetEnabled(bool enabled)
     {
         if (enabled)
         {
-            CreateOrReplaceScheduledTask();
+            // A healthy launcher and an unchanged task require no scheduler
+            // or launcher writes. Repair the launcher only when necessary.
+            if (!_launcherLifecycle.IsVerifiedAutostartLauncherPresent())
+                _launcherLifecycle.EnsureAutostartLauncherInstalled();
+
+            if (!_launcherLifecycle.IsVerifiedAutostartLauncherPresent())
+                throw new InvalidDataException("Autostart launcher verification failed.");
+
+            // Do not mistake COM/read errors for a missing or mismatched task.
+            if (!IsTaskDefinitionCurrent())
+            {
+                CreateOrReplaceScheduledTask();
+                if (!IsConfiguredForCurrentExecutable())
+                    throw new InvalidOperationException("Autostart task definition verification failed after registration.");
+            }
+
             RemoveLegacyRunEntry();
         }
         else
         {
             DeleteScheduledTask();
             RemoveLegacyRunEntry();
+            _launcherLifecycle.RemoveAutostartLauncher();
         }
     }
 
@@ -76,8 +95,8 @@ public sealed class AutostartService
 
             var russian = LocalizationService.EffectiveLanguage == UiLanguage.Russian;
             return IsConfiguredForCurrentExecutable()
-                ? (russian ? "Работает · Планировщик заданий · текущий portable EXE и SHA-256 совпадают." : "Working · Task Scheduler · current portable EXE and SHA-256 match.")
-                : (russian ? "Требует обновления · путь или SHA-256 portable EXE изменился. Нажмите «Сохранить»." : "Update required · portable EXE path or SHA-256 changed. Click Save.");
+                ? (russian ? "Работает · конфигурация задачи, защищённый Launcher и SHA-256 совпадают." : "Working · task definition, protected launcher and SHA-256 match.")
+                : (russian ? "Требует восстановления · конфигурация задачи, Launcher или SHA-256 не совпадают. Нажмите «Сохранить»." : "Repair required · task definition, launcher or SHA-256 does not match. Click Save.");
         }
 
         if (HasLegacyRunEntry())
@@ -86,7 +105,7 @@ public sealed class AutostartService
         return LocalizationService.EffectiveLanguage == UiLanguage.Russian ? "Отключена · задача автозагрузки не настроена." : "Disabled · autostart task is not configured.";
     }
 
-    private static void CreateOrReplaceScheduledTask()
+    private string BuildExpectedTaskXml()
     {
         var executable = GetCurrentExecutablePath();
         var userSid = WindowsIdentity.GetCurrent().User?.Value;
@@ -94,7 +113,12 @@ public sealed class AutostartService
             throw new InvalidOperationException("Не удалось определить SID текущего пользователя Windows.");
 
         var action = BuildExpectedTaskAction();
-        var taskXml = BuildTaskXml(userSid, action.Command, action.Arguments, executable);
+        return AutostartTaskDefinition.BuildTaskXml(userSid, action.Command, action.Arguments, executable);
+    }
+
+    private void CreateOrReplaceScheduledTask()
+    {
+        var taskXml = BuildExpectedTaskXml();
         var tempFile = Path.Combine(Path.GetTempPath(), $"GeniaFirewall-autostart-{Guid.NewGuid():N}.xml");
 
         try
@@ -135,154 +159,94 @@ public sealed class AutostartService
         }
     }
 
-    private static bool TryGetScheduledTaskInfo(out ScheduledTaskInfo taskInfo)
+    private static bool TryGetScheduledTaskInfo(out ScheduledTaskInfo taskInfo, string? expectedXml = null, bool strict = false)
     {
         taskInfo = default;
         object? serviceObject = null;
         object? folderObject = null;
         object? taskObject = null;
-        object? definitionObject = null;
-        object? actionsObject = null;
-        object? actionObject = null;
+        object? actualDefinitionObject = null;
+        object? expectedDefinitionObject = null;
 
         try
         {
-            var serviceType = Type.GetTypeFromProgID("Schedule.Service", throwOnError: false);
-            if (serviceType is null)
-                return false;
-
-            serviceObject = Activator.CreateInstance(serviceType);
-            if (serviceObject is null)
-                return false;
+            var serviceType = Type.GetTypeFromProgID("Schedule.Service", throwOnError: false)
+                ?? throw new InvalidOperationException("Task Scheduler COM API is unavailable.");
+            serviceObject = Activator.CreateInstance(serviceType)
+                ?? throw new InvalidOperationException("Task Scheduler COM initialization failed.");
 
             dynamic service = serviceObject;
             service.Connect();
             folderObject = service.GetFolder("\\");
             dynamic folder = folderObject;
-            taskObject = folder.GetTask(TaskName);
-            dynamic task = taskObject;
 
-            var enabled = (bool)task.Enabled;
-            definitionObject = task.Definition;
-            dynamic definition = definitionObject;
-            actionsObject = definition.Actions;
-            dynamic actions = actionsObject;
-            if ((int)actions.Count < 1)
+            // Normalize the intended definition before deciding whether a task
+            // needs registration. NewTask creates only an in-memory definition.
+            string? normalizedExpected = null;
+            if (expectedXml is not null)
             {
-                taskInfo = new ScheduledTaskInfo(enabled, string.Empty, string.Empty);
-                return true;
+                expectedDefinitionObject = service.NewTask(0);
+                dynamic expectedDefinition = expectedDefinitionObject;
+                expectedDefinition.XmlText = expectedXml;
+                normalizedExpected = (string)expectedDefinition.XmlText;
+                if (!AutostartTaskDefinition.Matches(normalizedExpected, normalizedExpected))
+                    throw new InvalidDataException("Expected autostart definition could not be verified.");
             }
 
-            actionObject = actions.Item(1);
-            dynamic action = actionObject;
-            var command = (string?)action.Path ?? string.Empty;
-            var arguments = (string?)action.Arguments ?? string.Empty;
-            taskInfo = new ScheduledTaskInfo(enabled, command, arguments);
+            try
+            {
+                taskObject = folder.GetTask(TaskName);
+            }
+            catch (COMException ex) when (ex.HResult == unchecked((int)0x80070002))
+            {
+                // ERROR_FILE_NOT_FOUND: the task does not exist.
+                return false;
+            }
+
+            dynamic task = taskObject;
+            var enabled = (bool)task.Enabled;
+            var actualXml = (string)task.Xml;
+            var root = XElement.Parse(actualXml);
+            XNamespace ns = "http://schemas.microsoft.com/windows/2004/02/mit/task";
+            var firstAction = root.Element(ns + "Actions")?.Elements().FirstOrDefault();
+            var command = (string?)firstAction?.Element(ns + "Command") ?? string.Empty;
+            var arguments = (string?)firstAction?.Element(ns + "Arguments") ?? string.Empty;
+
+            var definitionMatches = false;
+            if (enabled && normalizedExpected is not null)
+            {
+                actualDefinitionObject = service.NewTask(0);
+                dynamic actualDefinition = actualDefinitionObject;
+                actualDefinition.XmlText = actualXml;
+                var normalizedActual = (string)actualDefinition.XmlText;
+                definitionMatches = AutostartTaskDefinition.Matches(normalizedActual, normalizedExpected);
+            }
+
+            taskInfo = new ScheduledTaskInfo(enabled, command, arguments, definitionMatches);
             return true;
         }
-        catch
+        catch when (!strict)
         {
             return false;
         }
         finally
         {
-            ReleaseComObject(actionObject);
-            ReleaseComObject(actionsObject);
-            ReleaseComObject(definitionObject);
+            ReleaseComObject(expectedDefinitionObject);
+            ReleaseComObject(actualDefinitionObject);
             ReleaseComObject(taskObject);
             ReleaseComObject(folderObject);
             ReleaseComObject(serviceObject);
         }
     }
 
-    private static (string Command, string Arguments) BuildExpectedTaskAction()
+    private (string Command, string Arguments) BuildExpectedTaskAction()
     {
         var executable = GetCurrentExecutablePath();
-        using var executableStream = new FileStream(executable, FileMode.Open, FileAccess.Read, FileShare.Read);
-        var expectedHash = Convert.ToHexString(SHA256.HashData(executableStream));
-        var powerShell = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.Windows),
-            "System32",
-            "WindowsPowerShell",
-            "v1.0",
-            "powershell.exe");
-
-        if (!File.Exists(powerShell))
-            throw new FileNotFoundException("Не найден системный Windows PowerShell.", powerShell);
-
-        var escapedPath = executable.Replace("'", "''", StringComparison.Ordinal);
-        var script =
-            "$ErrorActionPreference='Stop';" +
-            $"$p='{escapedPath}';" +
-            $"$h='{expectedHash}';" +
-            "if(-not (Test-Path -LiteralPath $p -PathType Leaf)){exit 20};" +
-            "$a=(Get-FileHash -Algorithm SHA256 -LiteralPath $p).Hash;" +
-            "if($a -ne $h){exit 21};" +
-            "Start-Process -FilePath $p -ArgumentList '--background'";
-
-        var encodedCommand = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));
-        var arguments = $"-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {encodedCommand}";
-        return (powerShell, arguments);
-    }
-
-    private static string BuildTaskXml(string userSid, string command, string arguments, string executable)
-    {
-        static string Escape(string value) => SecurityElement.Escape(value) ?? string.Empty;
-
-        var now = DateTime.Now.ToString("yyyy-MM-dd'T'HH:mm:ss");
-        var workingDirectory = Path.GetDirectoryName(executable) ?? AppContext.BaseDirectory;
-        var xml = new StringBuilder(2048);
-
-        xml.AppendLine("<?xml version=\"1.0\" encoding=\"UTF-16\"?>");
-        xml.AppendLine($"<Task version=\"1.4\" xmlns=\"{TaskNamespace}\">");
-        xml.AppendLine("  <RegistrationInfo>");
-        xml.AppendLine($"    <Date>{Escape(now)}</Date>");
-        xml.AppendLine("    <Author>GeniaFirewall</Author>");
-        xml.AppendLine("    <Description>Starts GeniaFirewall Portable in the tray after logon. The action verifies the configured executable SHA-256 before elevation.</Description>");
-        xml.AppendLine("  </RegistrationInfo>");
-        xml.AppendLine("  <Triggers>");
-        xml.AppendLine("    <LogonTrigger>");
-        xml.AppendLine("      <Enabled>true</Enabled>");
-        xml.AppendLine($"      <UserId>{Escape(userSid)}</UserId>");
-        xml.AppendLine("      <Delay>PT10S</Delay>");
-        xml.AppendLine("    </LogonTrigger>");
-        xml.AppendLine("  </Triggers>");
-        xml.AppendLine("  <Principals>");
-        xml.AppendLine("    <Principal id=\"Author\">");
-        xml.AppendLine($"      <UserId>{Escape(userSid)}</UserId>");
-        xml.AppendLine("      <LogonType>InteractiveToken</LogonType>");
-        xml.AppendLine("      <RunLevel>HighestAvailable</RunLevel>");
-        xml.AppendLine("    </Principal>");
-        xml.AppendLine("  </Principals>");
-        xml.AppendLine("  <Settings>");
-        xml.AppendLine("    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>");
-        xml.AppendLine("    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>");
-        xml.AppendLine("    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>");
-        xml.AppendLine("    <AllowHardTerminate>true</AllowHardTerminate>");
-        xml.AppendLine("    <StartWhenAvailable>true</StartWhenAvailable>");
-        xml.AppendLine("    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>");
-        xml.AppendLine("    <IdleSettings>");
-        xml.AppendLine("      <StopOnIdleEnd>false</StopOnIdleEnd>");
-        xml.AppendLine("      <RestartOnIdle>false</RestartOnIdle>");
-        xml.AppendLine("    </IdleSettings>");
-        xml.AppendLine("    <AllowStartOnDemand>true</AllowStartOnDemand>");
-        xml.AppendLine("    <Enabled>true</Enabled>");
-        xml.AppendLine("    <Hidden>false</Hidden>");
-        xml.AppendLine("    <RunOnlyIfIdle>false</RunOnlyIfIdle>");
-        xml.AppendLine("    <WakeToRun>false</WakeToRun>");
-        xml.AppendLine("    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>");
-        xml.AppendLine("    <Priority>7</Priority>");
-        xml.AppendLine("  </Settings>");
-        xml.AppendLine("  <Actions Context=\"Author\">");
-        xml.AppendLine("    <Exec>");
-        xml.AppendLine($"      <Command>{Escape(command)}</Command>");
-        xml.AppendLine($"      <Arguments>{Escape(arguments)}</Arguments>");
-        xml.AppendLine($"      <WorkingDirectory>{Escape(workingDirectory)}</WorkingDirectory>");
-        xml.AppendLine("    </Exec>");
-        xml.AppendLine("  </Actions>");
-        xml.AppendLine("</Task>");
-
-        return xml.ToString();
+        using var stream = new FileStream(executable, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var hash = Convert.ToHexString(SHA256.HashData(stream));
+        // Pin the portable EXE hash in the task; run only the protected GUI verifier.
+        return (_launcherLifecycle.AutostartLauncherPath,
+                $"--sha256 {hash} --target \"{executable}\"");
     }
 
     private static string GetCurrentExecutablePath()
@@ -292,18 +256,6 @@ public sealed class AutostartService
             throw new InvalidOperationException("Не удалось определить путь к GeniaFirewall.exe.");
 
         return Path.GetFullPath(executable);
-    }
-
-    private static bool PathsEqual(string first, string second)
-    {
-        try
-        {
-            return string.Equals(Path.GetFullPath(first), Path.GetFullPath(second), StringComparison.OrdinalIgnoreCase);
-        }
-        catch
-        {
-            return string.Equals(first, second, StringComparison.OrdinalIgnoreCase);
-        }
     }
 
     private static bool HasLegacyRunEntry()
@@ -316,7 +268,7 @@ public sealed class AutostartService
     {
         try
         {
-            using var key = Registry.CurrentUser.CreateSubKey(LegacyRunKeyPath, writable: true);
+            using var key = Registry.CurrentUser.OpenSubKey(LegacyRunKeyPath, writable: true);
             key?.DeleteValue(LegacyValueName, throwOnMissingValue: false);
         }
         catch
@@ -368,6 +320,6 @@ public sealed class AutostartService
         }
     }
 
-    private readonly record struct ScheduledTaskInfo(bool Enabled, string Command, string Arguments);
+    private readonly record struct ScheduledTaskInfo(bool Enabled, string Command, string Arguments, bool DefinitionMatches);
     private readonly record struct ToolResult(int ExitCode, string StandardOutput, string StandardError);
 }
